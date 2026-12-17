@@ -11,6 +11,7 @@ import Foundation
         log(String(format: "SAYS %.2fs after the last word: ", Date().timeIntervalSince(lastWord)) + $0)
     }
     assistant.onStatus = { log("[\($0.rawValue)]") }
+    assistant.muted = !Settings.microphone
     await assistant.start()
 
     // The microphone never stops, so neither does this.

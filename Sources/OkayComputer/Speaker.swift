@@ -9,16 +9,15 @@ protocol Voice {
 
 struct LocalVoice: Voice {
     let manager: PocketTtsSmallManager
-    let name: String
 
-    init(_ model: PocketTtsSmallModel = .phonon31m, name: String = "en_us_Zoey") async throws {
-        (manager, self.name) = (PocketTtsSmallManager(model: model), name)
+    init(_ model: PocketTtsSmallModel = .phonon31m) async throws {
+        manager = PocketTtsSmallManager(model: model)
         try await manager.initialize()
         for try await _ in try await speak("Ready.") {}  // the first run is slow
     }
 
     func speak(_ text: String) async throws -> AsyncThrowingStream<[Float], Error> {
-        let frames = try await manager.synthesizeStreaming(text: text, voice: name)
+        let frames = try await manager.synthesizeStreaming(text: text, voice: Settings.voice)
         return AsyncThrowingStream { out in
             let task = Task {
                 do {
@@ -45,11 +44,12 @@ struct LocalVoice: Voice {
 
     private let engine: AVAudioEngine?
     private let talk = AVAudioPlayerNode(), cues = AVAudioPlayerNode(), hum = AVAudioPlayerNode()
+    private let pace = AVAudioUnitTimePitch()
     private let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
     private var sentences: [(text: String, volume: Float)] = []
     /// Everything said since it last fell silent, and when that sound ended, so Okay Computer never answers itself.
     private(set) var said = "", quietSince = Date.distantPast
-    private var worker: Task<Void, Never>?
+    private var worker: Task<Void, Never>?, sampling = false
     private var busyUntil = Date.distantPast
 
     /// Without an engine nothing is played or recorded. The tests use that.
@@ -60,10 +60,9 @@ struct LocalVoice: Voice {
         try engine.inputNode.setVoiceProcessingEnabled(true)
         engine.inputNode.voiceProcessingOtherAudioDuckingConfiguration =
             .init(enableAdvancedDucking: false, duckingLevel: .min)
-        for node in [talk, cues, hum] {
-            engine.attach(node)
-            engine.connect(node, to: engine.mainMixerNode, format: format)
-        }
+        for node in [talk, cues, hum, pace] { engine.attach(node) }
+        engine.connect(talk, to: pace, format: format)
+        for node in [pace, cues, hum] { engine.connect(node, to: engine.mainMixerNode, format: format) }
         try begin(microphone)
         // Headphones connected, speakers changed: start again on the new device.
         NotificationCenter.default.addObserver(
@@ -125,10 +124,17 @@ struct LocalVoice: Voice {
         if worker == nil { worker = Task { await work() } }
     }
 
+    /// Lets the window play a sample of the voice, even while it's off.
+    func sample(_ sentence: String) {
+        guard worker == nil else { return }
+        sampling = true
+        say(sentence)
+    }
+
     /// Silence now, and forget anything still waiting to be said.
     func cut() {
         if isTalking { quietSince = Date() }
-        sentences = []
+        (sentences, sampling) = ([], false)
         worker?.cancel()
         worker = nil
         busyUntil = .distantPast
@@ -140,7 +146,7 @@ struct LocalVoice: Voice {
 
     private func work() async {
         while !Task.isCancelled, !sentences.isEmpty {
-            if hold {
+            if hold, !sampling {
                 try? await Task.sleep(for: .milliseconds(50))
                 continue
             }
@@ -148,19 +154,21 @@ struct LocalVoice: Voice {
             if Date() > max(busyUntil, quietSince) + 2 { said = "" }
             said += " " + sentence
             var first = true
+            let speed = Settings.speed
+            (pace.rate, pace.bypass) = (Float(speed), speed == 1)
             do {
                 guard let voice else { break }
                 for try await samples in try await voice.speak(sentence) {
                     if Task.isCancelled { return }
                     if first { onPlay(sentence) }
                     first = false
-                    busyUntil = max(busyUntil, Date()) + Double(samples.count) / format.sampleRate
+                    busyUntil = max(busyUntil, Date()) + Double(samples.count) / format.sampleRate / speed
                     quietSince = busyUntil
                     play(samples.map { $0 * volume }, on: talk)
                 }
             } catch { log("voice failed: \(error)") }
         }
-        if !Task.isCancelled { worker = nil }
+        if !Task.isCancelled { (worker, sampling) = (nil, false) }
     }
 
     func play(_ cue: Cue) {
@@ -222,7 +230,8 @@ struct LocalVoice: Voice {
             let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count))
         else { return }
         buffer.frameLength = buffer.frameCapacity
-        buffer.floatChannelData![0].update(from: samples, count: samples.count)
+        let volume = node === talk ? 1 : Float(Settings.sounds)
+        buffer.floatChannelData![0].update(from: samples.map { $0 * volume }, count: samples.count)
         node.scheduleBuffer(buffer, at: nil, options: options)
     }
 }

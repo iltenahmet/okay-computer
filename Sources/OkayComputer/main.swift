@@ -1,57 +1,46 @@
 import AVFoundation
 import AppKit
 
-/// The menu bar icon: shows what Okay Computer is doing, mutes it, quits it.
+/// The menu bar icon: shows what Okay Computer is doing, and opens the window.
 @MainActor final class App: NSObject, NSApplicationDelegate {
     private let icon = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private let state = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let mute = NSMenuItem(title: "Mute Microphone", action: #selector(toggleMute), keyEquivalent: "m")
     private let assistant = Assistant(speaker: Speaker(engine: AVAudioEngine()))
+    private lazy var panel = Panel(assistant)
 
     func applicationDidFinishLaunching(_: Notification) {
-        let menu = NSMenu()
-        mute.target = self
-        menu.items = [
-            state, .separator(), mute,
-            NSMenuItem(title: "Quit Okay Computer", action: #selector(NSApplication.terminate), keyEquivalent: "q"),
-        ]
-        icon.menu = menu
-        assistant.onStatus = { [unowned self] in show($0) }
+        icon.button?.target = self
+        icon.button?.action = #selector(openWindow)
+        assistant.onStatus = { [unowned self] in show($0, assistant.problem) }
         show(.loading)
         log("launched")
         Task {
             guard await AVCaptureDevice.requestAccess(for: .audio) else {
-                state.title = "Allow the microphone in System Settings, then reopen"
-                return
+                return show(.failed, "Okay Computer isn't allowed to use the microphone. Allow it in System Settings, "
+                    + "under Privacy & Security, Microphone, then reopen Okay Computer.")
             }
             do { try assistant.speaker.open { [assistant] in assistant.ears.hear($0) } } catch {
-                state.title = "The microphone didn't start: \(error.localizedDescription)"
-                return
+                log("microphone failed: \(error)")
+                return show(.failed, "The microphone didn't start. Quit and reopen Okay Computer. (\(error.localizedDescription))")
             }
+            assistant.muted = !Settings.microphone
             await assistant.start()
+            await panel.refresh()
         }
     }
 
     func applicationWillTerminate(_: Notification) { assistant.codex.stop() }
 
-    @objc private func toggleMute() {
-        assistant.muted.toggle()
-        mute.state = assistant.muted ? .on : .off
+    /// Opening the app again from Finder shows the window too.
+    func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        openWindow()
+        return false
     }
 
-    private func show(_ status: Assistant.Status) {
-        state.title = status.rawValue
-        let symbol = switch status {
-        case .loading: "hourglass"
-        case .off: "moon.zzz"
-        case .ready: "waveform"
-        case .listening: "ear"
-        case .working: "gearshape"
-        case .speaking: "speaker.wave.2"
-        case .muted: "mic.slash"
-        case .failed: "exclamationmark.triangle"
-        }
-        icon.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: status.rawValue)
+    @objc private func openWindow() { panel.open() }
+
+    private func show(_ status: Assistant.Status, _ problem: String = "") {
+        panel.show(status, problem)
+        icon.button?.image = NSImage(systemSymbolName: status.symbol, accessibilityDescription: "Okay Computer: " + status.title)
     }
 }
 

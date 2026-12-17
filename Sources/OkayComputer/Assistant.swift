@@ -13,13 +13,15 @@ import AppKit
         If something makes no sense or isn't meant for you, reply only IGNORE.
         """
 
-    enum Status: String {
-        case loading = "Getting ready…", off = "Off. Say “Computer on”", ready = "On. Your turn", listening = "Listening…"
-        case working = "Working…", speaking = "Speaking…", muted = "Muted", failed = "Codex isn't running"
-    }
+    enum Status: String { case loading, off, ready, listening, working, speaking, muted, failed }
 
+    static let model = "gpt-6.1-terra"
     let ears = Ears(), speaker: Speaker, codex = Codex()
     var onStatus: (Status) -> Void = { _ in }
+    /// Every request and everything said back, for the window.
+    var onLine: (_ fromUser: Bool, _ text: String) -> Void = { _, _ in }
+    /// The last thing that went wrong, in plain words.
+    private(set) var problem = ""
     var muted = false { didSet { speaker.setMicrophone(muted: muted) } }
     private(set) var status = Status.loading { didSet { if status != oldValue { onStatus(status) } } }
     var isIdle: Bool { turn == nil && !sending && !speaker.isTalking && question == nil && !listening }
@@ -31,7 +33,7 @@ import AppKit
     /// The newest thing Codex wrote about the step it's on. It's only spoken if the job runs long.
     private var update = "", isUpdate = false, askedAt = Date.distantPast
     /// "Computer on" and "Computer off". While it's off, nothing said is kept, sent or answered.
-    private var isOn = false
+    private(set) var isOn = false
     /// The request being spoken. It can have pauses in it, and is sent once `sendAt` passes in silence.
     private var listening = false, request = "", continued = false, lastRequest = ""
     private var orderTaken = false, names: Set<String> = [], usualLoudness: Float = 0
@@ -65,12 +67,7 @@ import AppKit
                 "capabilities": ["experimentalApi": true],
             ])
             codex.notify("initialized")
-            // Full access, because controlling apps and reaching Orca don't work from Codex's sandbox.
-            let opened = try await codex.call("thread/start", [
-                "model": "gpt-6.1-terra", "cwd": NSHomeDirectory(), "sandbox": "danger-full-access",
-                "approvalPolicy": "never", "developerInstructions": Self.instructions,
-            ])
-            thread = (opened["thread"] as? JSON)?["id"] as? String
+            try await openThread()
             try await ears.start()
         } catch {
             log("start failed: \(error)")
@@ -87,7 +84,38 @@ import AppKit
             }
         }
         Task { while true { tick(); try? await Task.sleep(for: .milliseconds(100)) } }
-        speaker.say("Ready. Say, computer on.")
+        let forgot = Settings.thread != nil && Settings.thread != thread
+        speaker.say(
+            (forgot ? "I couldn't reopen our last conversation, so I'm starting fresh." : "Ready.")
+                + (muted ? " The microphone is off." : " Say, computer on."))
+    }
+
+    /// Carries on the last Codex conversation, so a restart doesn't wipe what it knows.
+    private func openThread() async throws {
+        // Full access, because controlling apps and reaching Orca don't work from Codex's sandbox.
+        let options: JSON = [
+            "model": Self.model, "cwd": NSHomeDirectory(), "sandbox": "danger-full-access",
+            "approvalPolicy": "never", "developerInstructions": Self.instructions,
+        ]
+        if let last = Settings.thread {
+            do {
+                _ = try await codex.call("thread/resume", options.merging(["threadId": last, "excludeTurns": true]) { $1 })
+                thread = last
+                log("carrying on the last conversation")
+                // It would keep following the instructions it started with, so add the current ones when they differ.
+                let update: JSON = ["type": "message", "role": "developer", "content": [
+                    ["type": "input_text", "text": "These instructions replace all earlier ones.\n" + Self.instructions],
+                ]]
+                if Settings.instructions != Self.instructions,
+                    (try? await codex.call("thread/inject_items", ["threadId": last, "items": [update]])) != nil
+                {
+                    log("gave it the current instructions")
+                    Settings.instructions = Self.instructions
+                }
+                return
+            } catch { log("couldn't carry on the last conversation: \(error)") }
+        }
+        thread = (try await codex.call("thread/start", options)["thread"] as? JSON)?["id"] as? String
     }
 
     // MARK: Hearing
@@ -236,7 +264,7 @@ import AppKit
         if sendAt <= Date() { submit() }
     }
 
-    private func turnOn() {
+    func turnOn() {
         log("ON")
         isOn = true
         speaker.play(.on)
@@ -244,7 +272,7 @@ import AppKit
         Task { try? await Task.sleep(for: .seconds(0.6)); if !listening { speaker.hold = false } }
     }
 
-    private func turnOff() {
+    func turnOff() {
         if !request.isEmpty { submit() }
         close()
         speaker.cut()
@@ -282,6 +310,7 @@ import AppKit
         guard !words.isEmpty else { return }
         log("for me: \(words)")
         lastRequest = words
+        onLine(true, words)
         send((wasContinued
             ? "(You got the start of this too early. This is the whole request; don't redo anything already done.) " : "") + words)
         // Something added to a running job can't be taken back without stopping the job.
@@ -292,6 +321,7 @@ import AppKit
     private func answer(_ words: String) -> Bool {
         guard let question else { return false }
         self.question = nil
+        onLine(true, words)
         if let id = question.answers {
             codex.reply(question.id, ["answers": [id: ["answers": [words]]]])
             close()
@@ -347,6 +377,8 @@ import AppKit
                 ])
                 let id = (started["turn"] as? JSON)?["id"] as? String
                 if id != endedTurn { turn = id }
+                // Only now is there something to carry on, and a reason to let go of the one before.
+                if Settings.thread != thread { (Settings.thread, Settings.instructions) = (thread, Self.instructions) }
             } catch { fail("That didn't reach Codex. \(error.localizedDescription)") }
         }
     }
@@ -390,6 +422,7 @@ import AppKit
     private func speak(_ text: String) {
         let words = Spoken.clean(text)
         guard !words.isEmpty, !words.hasPrefix("IGNORE") else { return }
+        onLine(false, words)
         speaker.say(words)
     }
 
@@ -419,6 +452,7 @@ import AppKit
 
     private func fail(_ words: String) {
         log("failed: \(words)")
+        problem = words
         speak(words)
         owesBell = true
         if failed { status = .failed }
@@ -437,6 +471,7 @@ import AppKit
         let quiet = isOn && !speaker.hold && !talking && !listening && !userTalking
         speaker.isHumming = quiet && working
         if quiet, working, !update.isEmpty, Date() > max(askedAt, speaker.quietSince) + 5 {
+            onLine(false, update)
             speaker.say(update, softly: true)
             update = ""
         }

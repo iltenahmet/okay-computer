@@ -8,6 +8,8 @@ Control your Mac by voice without looking at the screen. It's a menu bar app tha
 
 A faint hum means it's working. A single soft note means it's your turn.
 
+Click the menu bar icon to see the conversation, pick the voice and speed, or turn it on and off.
+
 ## Before you use it
 
 Codex runs with full access to your Mac and doesn't ask for approval. It is told to check with you before it messages people, deletes things or spends money, but nothing enforces that.
