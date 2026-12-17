@@ -168,6 +168,10 @@ import AppKit
             orderTaken = true
             return stop()
         }
+        if isOn, !muted, speaker.isTalking, text.range(of: #"\bcomputer,? off\W*$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            orderTaken = true
+            return turnOff()
+        }
         guard isOn, !muted, Self.isStop(text) || !isOwnVoice(text, began: began, whole: false) else { return }
         userTalking = true
         guard !listening, !Self.isFiller(text), Self.isStop(text) || !mayBeEcho(text, began: began) else { return }
