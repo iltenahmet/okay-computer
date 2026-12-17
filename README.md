@@ -24,3 +24,7 @@ open "Okay Computer.app"
 ```
 
 The first launch downloads the speech and voice models, which takes a few minutes.
+
+## License
+
+[MIT](LICENSE)
